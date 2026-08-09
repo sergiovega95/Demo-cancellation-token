@@ -1,0 +1,17 @@
+[
+  {
+    "Name": "Current selection",
+    "Projects": [
+      {
+        "Path": "GatewayApi\\GatewayApi.csproj",
+        "Action": "Start",
+        "DebugTarget": "https"
+      },
+      {
+        "Path": "BackendApi\\BackendApi.csproj",
+        "Action": "Start",
+        "DebugTarget": "https"
+      }
+    ]
+  }
+]

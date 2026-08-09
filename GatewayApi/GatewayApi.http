@@ -1,0 +1,11 @@
+<@GatewayApi_HostAddress = http://localhost:5145
+
+GET {{GatewayApi_HostAddress}}/api/gateway/call-backend
+Accept: application/json
+
+###
+
+GET {{GatewayApi_HostAddress}}/api/gateway/call-backend-transaccion
+Accept: application/json
+
+###

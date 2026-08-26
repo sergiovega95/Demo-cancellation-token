@@ -1,11 +1,24 @@
-<@GatewayApi_HostAddress = http://localhost:5145
+@GatewayApi_HostAddress = http://localhost:5145
 
 GET {{GatewayApi_HostAddress}}/api/gateway/call-backend
 Accept: application/json
 
 ###
 
-GET {{GatewayApi_HostAddress}}/api/gateway/call-backend-transaccion
+### Escenario 1: transacción completa (exitosa)
+GET {{GatewayApi_HostAddress}}/api/gateway/call-backend-transaccion-exitosa
+Accept: application/json
+
+###
+
+### Escenario 2: falla real en SQL Server -> ROLLBACK nativo
+GET {{GatewayApi_HostAddress}}/api/gateway/call-backend-transaccion-error
+Accept: application/json
+
+###
+
+### Escenario 3: el cliente se cansa de esperar (timeout de 15s) mientras el commit sigue corriendo
+GET {{GatewayApi_HostAddress}}/api/gateway/call-backend-transaccion-timeout
 Accept: application/json
 
 ###

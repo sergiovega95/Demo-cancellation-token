@@ -120,16 +120,23 @@ public class ProcessController : ControllerBase
 
     // ---------------------------------------------------------------------------------------------
     // Transacción real contra SQL Server (ADO.NET): INSERT en Clientes -> Pedidos -> PedidoDetalle,
-    // dentro de una única transacción. El COMMIT en sí es instantáneo en SQL Server, así que lo
-    // retrasamos artificialmente 20s (más que los 15s de paciencia del Gateway) para poder observar
-    // qué pasa cuando el cliente se cansa de esperar ANTES de que la transacción se confirme.
+    // dentro de una única transacción. El parámetro "escenario" controla qué le pasa a esa
+    // transacción, para poder probar los 3 casos desde el GatewayController:
+    //   - exitosa: INSERT + COMMIT normal, sin demoras.
+    //   - error:   tras insertar, se fuerza un error real de SQL Server -> ROLLBACK nativo.
+    //   - timeout (default): el COMMIT se retrasa 20s (más que los 15s de paciencia del Gateway)
+    //     para observar qué pasa cuando el cliente se cansa de esperar ANTES de que la
+    //     transacción se confirme.
     // ---------------------------------------------------------------------------------------------
     [HttpGet("transaccion")]
-    public async Task<IActionResult> EjecutarTransaccionAsync(CancellationToken cancellationToken)
+    public async Task<IActionResult> EjecutarTransaccionAsync(
+        CancellationToken cancellationToken, [FromQuery] string escenario = "timeout")
     {
         var requestId = Guid.NewGuid().ToString()[..8];
 
-        _logger.LogInformation("[{RequestId}] Petición recibida para insertar transacción en SQL Server.", requestId);
+        _logger.LogInformation(
+            "[{RequestId}] Petición recibida para insertar transacción en SQL Server. Escenario={Escenario}",
+            requestId, escenario);
 
         using var registration = cancellationToken.Register(() =>
             _logger.LogWarning(
@@ -150,34 +157,59 @@ public class ProcessController : ControllerBase
             _logger.LogInformation("[{RequestId}] BEGIN TRANSACTION", requestId);
 
             // Los INSERT sí respetan el token: si el cliente se cansa antes de llegar al COMMIT,
-            // se hace ROLLBACK y no queda nada persistido (no hace falta compensar).
+            // este bloque se corta con OperationCanceledException.
             clienteId = await InsertarClienteAsync(connection, transaction, requestId, cancellationToken);
             pedidoId = await InsertarPedidoAsync(connection, transaction, requestId, clienteId, cancellationToken);
             await InsertarDetalleAsync(connection, transaction, requestId, pedidoId, cancellationToken);
+
+            if (string.Equals(escenario, "error", StringComparison.OrdinalIgnoreCase))
+            {
+                // Escenario 2: forzamos un error real DENTRO de SQL Server después de insertar,
+                // para demostrar que el ROLLBACK nativo deshace todo lo insertado en la transacción.
+                await ForzarErrorSqlAsync(connection, transaction, requestId, cancellationToken);
+            }
+            else if (string.Equals(escenario, "exitosa", StringComparison.OrdinalIgnoreCase))
+            {
+                // Escenario 1: transacción normal, sin demoras artificiales.
+                _logger.LogInformation(
+                    "[{RequestId}] Filas insertadas (ClienteId={ClienteId}, PedidoId={PedidoId}). Confirmando COMMIT " +
+                    "sin demoras (escenario exitoso)...",
+                    requestId, clienteId, pedidoId);
+            }
+            else
+            {
+                // Escenario 3 (default): commit lento para que el cliente se canse de esperar.
+                _logger.LogInformation(
+                    "[{RequestId}] Filas insertadas (ClienteId={ClienteId}, PedidoId={PedidoId}). Retrasando el COMMIT " +
+                    "20s para simular una confirmación lenta...",
+                    requestId, clienteId, pedidoId);
+
+                // A propósito NO se usa el cancellationToken original aquí: representa el tiempo que
+                // la base de datos tarda en confirmar la transacción, algo que ya no se puede cancelar
+                // desde el cliente una vez que el COMMIT está en curso.
+                await Task.Delay(TimeSpan.FromSeconds(20));
+            }
+
+            await transaction.CommitAsync(CancellationToken.None);
+            _logger.LogInformation("[{RequestId}] COMMIT aplicado en SQL Server.", requestId);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex)
         {
+            // Cualquier falla ANTES o DURANTE el commit (cancelación en un INSERT, error de SQL Server,
+            // pérdida de conexión, etc.) dispara el ROLLBACK nativo de la transacción: como nunca llegó
+            // a confirmarse, no hace falta compensación manual, la propia base de datos deshace todo.
             _logger.LogError(
-                "[{RequestId}] Transacción abortada ANTES del COMMIT: se hace ROLLBACK, no requiere compensación.",
-                requestId);
+                ex,
+                "[{RequestId}] La transacción falló antes de confirmarse ({Motivo}): se hace ROLLBACK nativo de SQL Server.",
+                requestId, ex is OperationCanceledException ? "cliente canceló" : "error en la transacción");
 
             await transaction.RollbackAsync(CancellationToken.None);
             throw;
         }
 
-        _logger.LogInformation(
-            "[{RequestId}] Filas insertadas (ClienteId={ClienteId}, PedidoId={PedidoId}). Retrasando el COMMIT 20s " +
-            "para simular una confirmación lenta...",
-            requestId, clienteId, pedidoId);
-
-        // A propósito NO se usa el cancellationToken original aquí: representa el tiempo que la base
-        // de datos tarda en confirmar la transacción, algo que ya no se puede cancelar desde el cliente
-        // una vez que el COMMIT está en curso.
-        await Task.Delay(TimeSpan.FromSeconds(20));
-
-        await transaction.CommitAsync(CancellationToken.None);
-        _logger.LogInformation("[{RequestId}] COMMIT aplicado en SQL Server.", requestId);
-
+        // A partir de aquí el COMMIT ya se confirmó sin errores: la única razón para "deshacer" es que
+        // el cliente se haya cansado de esperar mientras tanto, y eso ya no lo arregla un ROLLBACK
+        // (la transacción ya no existe), así que se compensa a mano con DELETE.
         if (cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(
@@ -242,6 +274,18 @@ public class ProcessController : ControllerBase
 
         await cmd.ExecuteNonQueryAsync(cancellationToken);
         _logger.LogInformation("[{RequestId}] INSERT INTO PedidoDetalle OK (PedidoId={PedidoId})", requestId, pedidoId);
+    }
+
+    // Escenario 2: dispara a propósito un error real dentro de SQL Server (dentro de la transacción
+    // ya abierta), para que el catch de EjecutarTransaccionAsync haga el ROLLBACK nativo.
+    private async Task ForzarErrorSqlAsync(
+        SqlConnection connection, SqlTransaction transaction, string requestId, CancellationToken cancellationToken)
+    {
+        _logger.LogWarning("[{RequestId}] Forzando un error real de SQL Server a propósito (escenario de prueba)...", requestId);
+
+        const string sql = "RAISERROR('Error de negocio simulado: validación fallida en SQL Server.', 16, 1);";
+        await using var cmd = new SqlCommand(sql, connection, transaction);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // Deshace en SQL Server lo que ya se había confirmado (COMMIT) cuando el cliente ya se había ido.
